@@ -12,7 +12,7 @@ Usage:
     Open http://localhost:5000
 """
 
-from flask import Flask, render_template, request, redirect, url_for, jsonify, flash, abort, Response
+from flask import Flask, render_template, request, redirect, url_for, jsonify, flash, abort, Response, session
 from datetime import datetime, timedelta
 import csv
 import hmac

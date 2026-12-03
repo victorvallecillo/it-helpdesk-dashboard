@@ -52,6 +52,7 @@
       {% endfor %}
     {% endwith %}
     <form method="post">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-group">
         <label for="title">Title *</label>
         <input id="title" type="text" name="title" maxlength="120" required placeholder="Brief description of the issue">

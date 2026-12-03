@@ -8,7 +8,7 @@ A small local ticketing demo built with Python and Flask. It lets you practice c
 
 ---
 
-> This app is a local portfolio demo. It has no login or CSRF protection; don't enter real user data or expose it to a network.
+> This app is a local portfolio demo with no user accounts. Use fictional data only and keep it on your own machine; do not expose it to a network.
 
 ## 📸 Features
 
@@ -17,6 +17,8 @@ A small local ticketing demo built with Python and Flask. It lets you practice c
 - **Ticket detail view** with status updates, priority changes, reassignment, and threaded comments
 - **Filter & search** by status, priority, category, or free-text search
 - **Priority-sorted queue** — Critical and High tickets always surface first
+- **Response targets** — illustrative priority-based timers, overdue metric, and overdue filter
+- **CSV export** — export the filtered ticket list for practice reporting
 - **REST API endpoint** `/api/metrics` returning JSON stats for integration
 - **Sample data** pre-loaded on first run — ready to demo immediately
 
@@ -38,7 +40,7 @@ python app.py
 # 4. Open http://localhost:5000
 ```
 
-The database and sample tickets are created automatically on first run. Set `FLASK_SECRET_KEY` if you want a consistent session key between restarts; otherwise a temporary local key is generated.
+The database and sample tickets are created automatically on first run. Set `FLASK_SECRET_KEY` if you want a consistent session key between restarts; otherwise a temporary local key is generated. POST forms include CSRF protection. The response targets are practice examples (Critical 4h, High 8h, Medium 24h, Low 72h), not contractual SLAs.
 
 ---
 
@@ -64,7 +66,7 @@ The database and sample tickets are created automatically on first run. Set `FLA
 
 
 
-*These are illustrative targets for the demo, not an SLA. The app does not currently track response timers.*
+*Targets are illustrative only. The app tracks elapsed time against these demo values; it does not pause timers for business hours or holidays.*
 
 ---
 
@@ -131,11 +133,13 @@ it-helpdesk-dashboard/
 ## 🔮 Possible Extensions
 
 - Email notifications on ticket creation / status change (smtplib)
-- SLA timer — flag tickets exceeding response time target
 - User authentication (Flask-Login)
-- Export tickets to CSV for reporting
 - Integration with Microsoft Teams webhook for alerts
 
 ---
 
 *Built as part of an IT portfolio alongside [Microsoft 365 Admin Lab](https://github.com/victorvallecillo/m365-admin-lab).*
+
+## Tests
+
+Run `python -m pip install Flask pytest` and `python -m pytest -q`. The tests cover ticket creation, CSRF checks, status changes, overdue targets, and safe CSV output. GitHub Actions runs these checks on pushes and pull requests.

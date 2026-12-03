@@ -12,19 +12,44 @@ Usage:
     Open http://localhost:5000
 """
 
-from flask import Flask, render_template, request, redirect, url_for, jsonify, flash
-from datetime import datetime
+from flask import Flask, render_template, request, redirect, url_for, jsonify, flash, abort, Response
+from datetime import datetime, timedelta
+import csv
+import hmac
+import io
+import secrets
 import sqlite3
 import os
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(32)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(
     MAX_CONTENT_LENGTH=16 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0") == "1",
 )
-DB_PATH = "helpdesk.db"
+DB_PATH = os.environ.get("HELPDESK_DB", os.path.join(os.path.dirname(__file__), "helpdesk.db"))
+SLA_HOURS = {"Critical": 4, "High": 8, "Medium": 24, "Low": 72}
+
+@app.before_request
+def protect_state_changes():
+    if request.method == "POST":
+        expected = session.get("csrf_token", "")
+        provided = request.form.get("csrf_token", "") or request.headers.get("X-CSRF-Token", "")
+        if not expected or not provided or not hmac.compare_digest(expected, provided):
+            abort(400, description="The form expired. Reload the page and try again.")
+
+@app.context_processor
+def csrf_context():
+    def csrf_token():
+        token = session.get("csrf_token")
+        if token is None:
+            token = secrets.token_urlsafe(32)
+            session["csrf_token"] = token
+        return token
+    return {"csrf_token": csrf_token}
+
 CATEGORIES = {"Hardware", "Software", "Network", "Access", "Onboarding", "Email", "General"}
 PRIORITIES = {"Low", "Medium", "High", "Critical"}
 STATUSES = {"Open", "In Progress", "Resolved", "Closed"}
@@ -85,17 +110,26 @@ def init_db():
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
 
-@app.route("/")
-def index():
-    db = get_db()
-    status_filter  = request.args.get("status", "")
-    priority_filter = request.args.get("priority", "")
-    category_filter = request.args.get("category", "")
-    search = request.args.get("q", "")
+def ticket_due_at(ticket):
+    try:
+        created = datetime.strptime(ticket["created_at"], "%Y-%m-%d %H:%M")
+    except (ValueError, TypeError):
+        return None
+    return created + timedelta(hours=SLA_HOURS.get(ticket["priority"], 24))
 
+def filter_query(args):
+    status_filter = args.get("status", "")
+    priority_filter = args.get("priority", "")
+    category_filter = args.get("category", "")
+    search = args.get("q", "").strip()[:100]
+    if status_filter not in STATUSES:
+        status_filter = ""
+    if priority_filter not in PRIORITIES:
+        priority_filter = ""
+    if category_filter not in CATEGORIES:
+        category_filter = ""
     query = "SELECT * FROM tickets WHERE 1=1"
     params = []
-
     if status_filter:
         query += " AND status = ?"
         params.append(status_filter)
@@ -107,27 +141,56 @@ def index():
         params.append(category_filter)
     if search:
         query += " AND (title LIKE ? OR requester LIKE ? OR description LIKE ?)"
-        params += [f"%{search}%"] * 3
-
+        params.extend([f"%{search}%"] * 3)
     query += " ORDER BY CASE priority WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END, created_at DESC"
-    tickets = db.execute(query, params).fetchall()
+    return query, params, {"status": status_filter, "priority": priority_filter, "category": category_filter, "q": search}
 
-    # Metrics
+def enrich_tickets(tickets, now=None):
+    now = now or datetime.now()
+    result = []
+    for ticket in tickets:
+        item = dict(ticket)
+        due = ticket_due_at(item)
+        active = item["status"] not in ("Resolved", "Closed")
+        item["sla_due"] = due.strftime("%Y-%m-%d %H:%M") if due else "Unknown"
+        item["sla_overdue"] = bool(active and due and now > due)
+        result.append(item)
+    return result
+
+@app.route("/")
+def index():
+    db = get_db()
+    query, params, filters = filter_query(request.args)
+    tickets = enrich_tickets(db.execute(query, params).fetchall())
+    sla_filter = request.args.get("sla", "")
+    if sla_filter == "overdue":
+        tickets = [ticket for ticket in tickets if ticket["sla_overdue"]]
     metrics = {
-        "total":       db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0],
-        "open":        db.execute("SELECT COUNT(*) FROM tickets WHERE status='Open'").fetchone()[0],
+        "total": db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0],
+        "open": db.execute("SELECT COUNT(*) FROM tickets WHERE status='Open'").fetchone()[0],
         "in_progress": db.execute("SELECT COUNT(*) FROM tickets WHERE status='In Progress'").fetchone()[0],
-        "resolved":    db.execute("SELECT COUNT(*) FROM tickets WHERE status='Resolved'").fetchone()[0],
-        "high":        db.execute("SELECT COUNT(*) FROM tickets WHERE priority IN ('High','Critical') AND status NOT IN ('Resolved','Closed')").fetchone()[0],
+        "resolved": db.execute("SELECT COUNT(*) FROM tickets WHERE status='Resolved'").fetchone()[0],
+        "high": db.execute("SELECT COUNT(*) FROM tickets WHERE priority IN ('High','Critical') AND status NOT IN ('Resolved','Closed')").fetchone()[0],
+        "overdue": sum(ticket["sla_overdue"] for ticket in enrich_tickets(db.execute("SELECT * FROM tickets WHERE status NOT IN ('Resolved','Closed')").fetchall())),
     }
+    categories = sorted(r[0] for r in db.execute("SELECT DISTINCT category FROM tickets").fetchall())
+    db.close()
+    return render_template("index.html", tickets=tickets, metrics=metrics, categories=categories, filters=filters, sla_filter=sla_filter)
 
-    categories = [r[0] for r in db.execute("SELECT DISTINCT category FROM tickets").fetchall()]
-
-    return render_template("index.html", tickets=tickets, metrics=metrics,
-                           categories=categories, filters={
-                               "status": status_filter, "priority": priority_filter,
-                               "category": category_filter, "q": search
-                           })
+@app.route("/tickets.csv")
+def export_tickets():
+    db = get_db()
+    query, params, _ = filter_query(request.args)
+    tickets = db.execute(query, params).fetchall()
+    db.close()
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["ID", "Title", "Category", "Priority", "Status", "Requester", "Assigned To", "Created", "SLA Due", "SLA Overdue"])
+    for ticket in enrich_tickets(tickets):
+        values = [ticket["id"], ticket["title"], ticket["category"], ticket["priority"], ticket["status"], ticket["requester"], ticket["assigned_to"], ticket["created_at"], ticket["sla_due"], "Yes" if ticket["sla_overdue"] else "No"]
+        safe_values = [f"'{value}" if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")) else value for value in values]
+        writer.writerow(safe_values)
+    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=helpdesk-tickets.csv"})
 
 @app.route("/ticket/new", methods=["GET", "POST"])
 def new_ticket():
@@ -171,6 +234,7 @@ def view_ticket(ticket_id):
     if not ticket:
         flash("Ticket not found.", "danger")
         return redirect(url_for("index"))
+    ticket = enrich_tickets([ticket])[0]
     return render_template("ticket.html", ticket=ticket, comments=comments)
 
 @app.route("/ticket/<int:ticket_id>/update", methods=["POST"])
@@ -191,10 +255,8 @@ def update_ticket(ticket_id):
         return redirect(url_for("view_ticket", ticket_id=ticket_id))
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    if new_status == "Resolved":
-        resolved_at = ticket["resolved_at"] if ticket["status"] == "Resolved" else now
-    elif new_status == "Closed" and ticket["status"] == "Resolved":
-        resolved_at = ticket["resolved_at"]
+    if new_status in {"Resolved", "Closed"}:
+        resolved_at = ticket["resolved_at"] or now
     else:
         resolved_at = None
     db.execute("""UPDATE tickets SET
